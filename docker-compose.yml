@@ -1,0 +1,26 @@
+services:
+  mock-erp:
+    build:
+      context: .
+      dockerfile: docker/mock-erp.Dockerfile
+    ports:
+      - "127.0.0.1:8100:8000"
+    environment:
+      ERP_DATA_PATH: /data/erp.json
+      ERP_MIN_LATENCY_MS: 100
+      ERP_MAX_LATENCY_MS: 800
+      ERP_ERROR_RATE: 0.05
+    volumes:
+      - type: bind
+        source: ./data/generated/erp.json
+        target: /data/erp.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+      start_interval: 1s

@@ -1,0 +1,6 @@
+*
+!pyproject.toml
+!README.md
+!src/invoice_desk
+!src/mock_erp
+**/__pycache__
