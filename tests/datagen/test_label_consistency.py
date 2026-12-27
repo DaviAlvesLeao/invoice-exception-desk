@@ -31,6 +31,7 @@ from decimal import Decimal
 
 import pytest
 
+from datagen.dataset import build_dataset
 from datagen.scenarios import BUILDERS, IdFactory, build_clean, build_multi
 from datagen.world import build_world
 from invoice_desk.domain.findings import Cause
@@ -97,3 +98,19 @@ def test_documents_show_exactly_the_labelled_discrepancies(name):
             scenario.posted_invoices,
         )
         assert actual == expected
+
+
+def test_labels_hold_against_the_whole_erp():
+    erp, keys = build_dataset()
+    orders = {po.po_number: po for po in erp.purchase_orders}
+    suppliers = {s.name: s.supplier_id for s in erp.suppliers}
+    for key in keys:
+        invoice = key.invoice
+        supplier_id = suppliers[invoice.supplier_name]
+        actual = recompute(
+            invoice,
+            orders[invoice.po_number],
+            [r for r in erp.receipts if r.po_number == invoice.po_number],
+            [p for p in erp.posted_invoices if p.supplier_id == supplier_id],
+        )
+        assert actual == {(f.type.value, f.sku) for f in key.findings}, key.case_id
