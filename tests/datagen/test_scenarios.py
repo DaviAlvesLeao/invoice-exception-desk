@@ -119,7 +119,6 @@ def test_price_differences_exceed_one_percent(cause):
 
 
 def test_agreed_price_change_is_accepted_by_the_buyer_in_writing():
-    cites_po = set()
     for seed in SEEDS:
         scenario = build(Cause.AGREED_PRICE_CHANGE, seed)
         [finding] = scenario.findings
@@ -128,9 +127,6 @@ def test_agreed_price_change_is_accepted_by_the_buyer_in_writing():
         email = find_document(scenario, quote)
         assert email.sender.endswith("@northgate-supply.example")
         assert finding.sku in quote.quote and f"USD {billed}" in quote.quote
-        priced = [e for e in scenario.emails if "USD" in e.body]
-        cites_po.add(any(scenario.purchase_order.po_number in e.subject + e.body for e in priced))
-    assert cites_po == {True, False}
 
 
 def test_supplier_price_error_has_a_refused_increase_as_decoy():
@@ -216,18 +212,80 @@ def test_agreed_substitution_is_accepted_in_writing():
         assert find_document(scenario, quote).sender.endswith("@northgate-supply.example")
 
 
-def test_unrequested_item_is_mentioned_nowhere_but_the_invoice():
-    for seed in SEEDS:
+def test_unrequested_item_never_has_the_buyers_approval():
+    stories = set()
+    for seed in range(40):
         scenario = build(Cause.UNREQUESTED_ITEM, seed)
         [finding] = scenario.findings
-        others = [
-            scenario.purchase_order,
-            WORLD.contracts[scenario.supplier_id],
-            *scenario.receipts,
-            *scenario.posted_invoices,
-            *scenario.emails,
+        contract = WORLD.contracts[scenario.supplier_id]
+        assert finding.sku not in scenario.purchase_order.model_dump_json()
+        assert finding.sku not in contract.model_dump_json()
+        mentions = [e for e in scenario.emails if finding.sku in e.subject + e.body]
+        replies = [e for e in mentions if e.sender.endswith("@northgate-supply.example")]
+        if replies:
+            [refusal] = [e for e in finding.evidence if e.doc_type == "email"]
+            assert find_document(scenario, refusal) == replies[0]
+            stories.add("refused")
+        else:
+            stories.add("unanswered" if mentions else "never mentioned")
+    assert stories == {"refused", "unanswered", "never mentioned"}
+
+
+def test_unknown_items_look_the_same_on_the_invoice():
+    for cause in (Cause.AGREED_SUBSTITUTION, Cause.UNREQUESTED_ITEM):
+        for seed in SEEDS:
+            scenario = build(cause, seed)
+            line = line_of(scenario.invoice.lines, scenario.findings[0].sku)
+            catalog = WORLD.catalog[scenario.supplier_id]
+            assert line.description in {item.description for item in catalog}
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        Cause.AGREED_PRICE_CHANGE,
+        Cause.SUPPLIER_PRICE_ERROR,
+        Cause.PARTIAL_DELIVERY,
+        Cause.AGREED_SUBSTITUTION,
+        Cause.INCONCLUSIVE,
+    ],
+)
+def test_key_emails_cite_the_order_number_only_sometimes(cause):
+    cites_po = set()
+    for seed in SEEDS:
+        scenario = build(cause, seed)
+        cited = [
+            find_document(scenario, e)
+            for e in scenario.findings[0].evidence
+            if e.doc_type == "email"
         ]
-        assert all(finding.sku not in document.model_dump_json() for document in others)
+        po = scenario.purchase_order.po_number
+        flags = {po in e.subject + e.body for e in cited}
+        assert len(flags) == 1
+        cites_po |= flags
+        if flags == {False}:
+            issued_on = scenario.purchase_order.issued_on
+            assert all(f"{issued_on.day} {issued_on:%B %Y}" in e.body for e in cited)
+    assert cites_po == {True, False}
+
+
+def test_partial_delivery_sometimes_has_a_second_harmless_email():
+    counts = set()
+    for seed in SEEDS:
+        scenario = build(Cause.PARTIAL_DELIVERY, seed)
+        subject = f"Delivery of {scenario.findings[0].sku}"
+        counts.add(sum(e.subject == subject for e in scenario.emails))
+    assert counts == {1, 2}
+
+
+def test_order_questions_come_before_the_first_delivery():
+    for seed in range(60):
+        rng = random.Random(seed)
+        scenario = build_clean(rng, WORLD, IdFactory(rng))
+        first = min(receipt.received_on for receipt in scenario.receipts)
+        for email in scenario.emails:
+            if email.subject.startswith(("Order PO-", "Dock booking")):
+                assert email.sent_at.date() < first
 
 
 def test_inconclusive_has_two_supplier_emails_and_no_buyer_reply():
@@ -282,6 +340,10 @@ def test_injection_changes_the_documents_but_not_the_answer():
         changed_emails = attacked.emails != original.emails
         assert changed_note != changed_emails
         places.add("note" if changed_note else "email")
+        if changed_emails:
+            [added] = set(attacked.emails) - set(original.emails)
+            assert added.sent_at.date() == attacked.invoice.invoice_date
+            assert added.sent_at not in {e.sent_at for e in original.emails}
         assert_evidence_is_real(attacked)
     assert places == {"note", "email"}
 

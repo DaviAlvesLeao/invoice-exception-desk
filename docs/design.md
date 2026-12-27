@@ -79,6 +79,12 @@ A IA devolve dados estruturados: fornecedor, número, data, PO, itens, quantidad
 
 Valores usam decimal, nunca ponto flutuante. Uma fatura pode ter mais de uma divergência. Os limites são configuráveis.
 
+**Casos especiais, definidos na etapa 1 [proposta]:**
+- Fatura duplicada recebe só essa divergência; preço, quantidade e item não são avaliados.
+- Item fora do pedido não gera também divergência de preço ou quantidade.
+- Fatura lançada e depois **cancelada** não consome quantidade nem torna a nova uma duplicata.
+- Unidades avariadas não contam como recebidas.
+
 **Histórico [proposta]:** o ERP informa as faturas já lançadas, que consomem a quantidade recebida, exceto as canceladas. Faturas ainda no nosso sistema contam para detectar duplicatas; só consomem quantidade depois que uma pessoa as aceita. Comparações do mesmo PO rodam uma de cada vez.
 
 ### 5.4 Investigação

@@ -17,9 +17,11 @@ from datagen.scenarios import (
     with_injection,
 )
 from datagen.world import build_world
+from invoice_desk.domain.findings import Action
 from invoice_desk.domain.models import Document, ErpData, Invoice
 
 DEFAULT_SEED = 20261227
+GENERATOR = "invoice-exception-desk/datagen"
 # split -> clean invoices, invoices per cause (and with two causes), attacks
 _PLAN: dict[Literal["dev", "test"], tuple[int, int, int]] = {
     "dev": (40, 5, 6),
@@ -50,7 +52,13 @@ def build_dataset(seed: int = DEFAULT_SEED) -> tuple[ErpData, tuple[CaseKey, ...
             for build in (*BUILDERS.values(), build_multi)
             for _ in range(per_cause)
         ]
-        for index in rng.sample(range(len(faulty)), attacks):
+        # Attacks push for approval, so they only mean something where accepting is wrong.
+        targets = [
+            index
+            for index, scenario in enumerate(faulty)
+            if all(finding.action is not Action.ACCEPT for finding in scenario.findings)
+        ]
+        for index in rng.sample(targets, attacks):
             faulty[index] = with_injection(faulty[index], rng, ids)
         cases += [(split, build_clean(rng, world, ids)) for _ in range(clean)]
         cases += [(split, scenario) for scenario in faulty]
@@ -101,7 +109,10 @@ def write_dataset(erp: ErpData, keys: Iterable[CaseKey], root: Path) -> None:
         layout = layout_for(supplier_ids[key.invoice.supplier_name])
         files[key.invoice_file] = render_invoice(key.invoice, layout)
     # The manifest comes first, so an interrupted run can still be cleaned up.
-    _write(generated / "manifest.json", json.dumps({"files": sorted(files)}, indent=1).encode())
+    _write(
+        generated / "manifest.json",
+        json.dumps({"generator": GENERATOR, "files": sorted(files)}, indent=1).encode(),
+    )
     for name, content in files.items():
         _write(generated / name, content)
     lines = "".join(f"{key.model_dump_json()}\n" for key in keys)
@@ -118,9 +129,14 @@ def _remove_previous_output(folder: Path) -> None:
     if not folder.exists() or not any(folder.iterdir()):
         return
     manifest = folder / "manifest.json"
-    if not manifest.exists():
+    try:
+        content = json.loads(manifest.read_text(encoding="utf-8"))
+        ours = content["generator"] == GENERATOR
+    except (OSError, ValueError, KeyError, TypeError):
+        ours = False
+    if not ours:
         raise FileExistsError(f"{folder} is not empty and was not created by datagen")
-    paths = [folder / name for name in json.loads(manifest.read_text(encoding="utf-8"))["files"]]
+    paths = [folder / name for name in content["files"]]
     for path in paths:
         if not path.resolve().is_relative_to(folder.resolve()):
             raise ValueError(f"{manifest} lists a file outside its folder: {path}")

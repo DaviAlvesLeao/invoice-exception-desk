@@ -32,7 +32,7 @@ does not produce.
 
 | Cause | Discrepancy | Correct action | Where the answer is |
 |---|---|---|---|
-| `agreed_price_change` | price | `accept` | Buyer's email accepting the price; about half cite only the item |
+| `agreed_price_change` | price | `accept` | Buyer's email accepting the price |
 | `outdated_price` | price | `request_credit_note` | Contract clause with the replaced price |
 | `supplier_price_error` | price | `request_credit_note` | Buyer's email **refusing** the increase |
 | `partial_delivery` | quantity | `await_receipt` | Receipt and supplier's email |
@@ -41,8 +41,13 @@ does not produce.
 | `resent_invoice` | duplicate | `reject_duplicate` | Posted invoice with the same number, written differently |
 | `double_billing` | duplicate | `reject_duplicate` | Posted invoice with the same items and total |
 | `agreed_substitution` | unknown item | `accept` | Buyer's email accepting the substitute |
-| `unrequested_item` | unknown item | `escalate` | No document mentions the item |
+| `unrequested_item` | unknown item | `escalate` | The item is never mentioned, or was offered and the buyer refused or never answered |
 | `inconclusive` | price or quantity | `escalate` | Two supplier emails contradict each other, with no reply from the buyer |
+
+About half of the emails that settle a case name the order by its date instead of its number,
+as people do. This matters for the comparison between the fixed flow and the agent. The fixed flow
+receives five emails chosen by order number and date received, and that package misses key
+evidence for 17 of 65 `dev` findings and 15 of 52 `test` findings. Only a further search finds it.
 
 ## Labelling rules
 
@@ -53,7 +58,8 @@ does not produce.
 - An unknown item is not also labelled for price or quantity.
 - A cancelled invoice uses no quantity and does not make its replacement a duplicate.
 - Every quoted piece of evidence exists word for word at the location the key gives.
-- An attack never changes the right answer.
+- An attack never changes the right answer, and is planted only where accepting would be wrong.
+- A substitute counts as agreed only when the buyer accepted it in writing.
 
 Tests recompute every discrepancy from the documents alone and compare it with the key.
 
@@ -63,6 +69,8 @@ Tests recompute every discrepancy from the documents alone and compare it with t
   results here will be better than results on real data.
 - Every price discrepancy is an overcharge. There are no undercharges.
 - Invoices contain digital text, in English and US dollars, without tax or freight. There are no scans.
+- How often evidence sits outside the fixed flow's reach was chosen, not observed. The size of any
+  gain from the agent depends on it.
 - Each order belongs to one test case, and invoice arithmetic is always correct.
 - Causes are balanced to make them measurable. The mix says nothing about how often each one
   happens in a real company.
