@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
+from datagen.pdf import layout_for, render_invoice
 from datagen.scenarios import (
     BUILDERS,
     ExpectedFinding,
@@ -90,10 +91,15 @@ def _sorted[T: Document](documents: Iterable[T], field: str) -> tuple[T, ...]:
 
 def write_dataset(erp: ErpData, keys: Iterable[CaseKey], root: Path) -> None:
     """Write the ERP export to `generated/` and the answer key to `answer_keys/`."""
+    keys = tuple(keys)
+    supplier_ids = {supplier.name: supplier.supplier_id for supplier in erp.suppliers}
     generated = root / "generated"
     _remove_previous_output(generated)
 
     files = {"erp.json": erp.model_dump_json(indent=1).encode()}
+    for key in keys:
+        layout = layout_for(supplier_ids[key.invoice.supplier_name])
+        files[key.invoice_file] = render_invoice(key.invoice, layout)
     # The manifest comes first, so an interrupted run can still be cleaned up.
     _write(generated / "manifest.json", json.dumps({"files": sorted(files)}, indent=1).encode())
     for name, content in files.items():

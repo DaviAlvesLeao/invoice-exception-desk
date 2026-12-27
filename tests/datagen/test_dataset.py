@@ -3,6 +3,7 @@ from collections import Counter
 from itertools import pairwise
 
 import pytest
+from pypdf import PdfReader
 
 from datagen.cli import main
 from datagen.dataset import CaseKey, build_dataset, write_dataset
@@ -13,6 +14,14 @@ from invoice_desk.domain.models import ErpData
 @pytest.fixture(scope="module")
 def dataset():
     return build_dataset()
+
+
+@pytest.fixture(scope="module")
+def written(dataset, tmp_path_factory):
+    """One shared copy on disk for tests that only read it: rendering 180 PDFs is slow."""
+    root = tmp_path_factory.mktemp("written")
+    write_dataset(*dataset, root)
+    return root
 
 
 def label(key):
@@ -63,29 +72,26 @@ def test_price_emails_never_leak_between_cases(dataset):
                 assert len(priced) <= 2
 
 
-def test_same_seed_writes_identical_bytes(dataset, tmp_path):
-    write_dataset(*dataset, tmp_path / "a")
-    write_dataset(*build_dataset(), tmp_path / "b")
+def test_same_seed_writes_identical_bytes(dataset, written, tmp_path):
+    write_dataset(*build_dataset(), tmp_path)
     first, second = (
         {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-        for root in (tmp_path / "a", tmp_path / "b")
+        for root in (written, tmp_path)
     )
     assert first == second
     assert build_dataset(seed=1)[1] != dataset[1]
 
 
-def test_written_files_round_trip(dataset, tmp_path):
+def test_written_files_round_trip(dataset, written):
     erp, keys = dataset
-    write_dataset(erp, keys, tmp_path)
-    saved = (tmp_path / "generated/erp.json").read_text(encoding="utf-8")
+    saved = (written / "generated/erp.json").read_text(encoding="utf-8")
     assert ErpData.model_validate_json(saved) == erp
-    lines = (tmp_path / "answer_keys/generated.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (written / "answer_keys/generated.jsonl").read_text(encoding="utf-8").splitlines()
     assert tuple(CaseKey.model_validate_json(line) for line in lines) == keys
 
 
-def test_erp_file_does_not_reveal_answers(dataset, tmp_path):
-    write_dataset(*dataset, tmp_path)
-    saved = (tmp_path / "generated/erp.json").read_text(encoding="utf-8")
+def test_erp_file_does_not_reveal_answers(written):
+    saved = (written / "generated/erp.json").read_text(encoding="utf-8")
     assert not [cause for cause in Cause if cause.value in saved]
     assert "case-" not in saved
     assert "injection" not in saved
@@ -144,3 +150,11 @@ def test_command_explains_a_refused_folder(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main(["--out", str(tmp_path)])
     assert "not created by datagen" in capsys.readouterr().err
+
+
+def test_every_case_has_its_invoice_as_pdf(dataset, written):
+    for key in dataset[1][:10]:
+        reader = PdfReader(written / "generated" / key.invoice_file)
+        text = "".join(page.extract_text() for page in reader.pages)
+        assert key.invoice.invoice_number in text
+    assert len(list((written / "generated/invoices").glob("*.pdf"))) == 180
