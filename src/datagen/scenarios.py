@@ -5,11 +5,13 @@ documents and recording the finding, so the label always follows from what was p
 """
 
 import random
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 
-from datagen.world import CatalogItem, World
+from datagen import wording
+from datagen.world import CatalogItem, World, scale_price
 from invoice_desk.domain.findings import Action, Cause, DiscrepancyType, EvidenceRef
 from invoice_desk.domain.models import (
     Document,
@@ -26,6 +28,7 @@ from invoice_desk.domain.models import (
 
 REFERENCE_DATE = date(2026, 6, 30)
 _FIRST_ORDER_DATE = date(2026, 3, 2)
+BUYER_DOMAIN = "@northgate-supply.example"
 _BUYERS = ("Dana Whitfield", "Marcus Oyelaran", "Priya Raman")
 _CONTACTS = ("Alex Moreau", "Jordan Pike", "Sam Lindqvist", "Robin Castellano")
 _COURTESY_NOTES = ("", "", "Payment terms: net 30 days.", "Thank you for your business.")
@@ -48,6 +51,21 @@ _ROUTINE_EMAILS = (
     ),
     ("Dock booking for {po}", "Could you confirm the dock opening hours for {po}?"),
 )
+
+
+ACTIONS = {
+    Cause.AGREED_PRICE_CHANGE: Action.ACCEPT,
+    Cause.OUTDATED_PRICE: Action.REQUEST_CREDIT_NOTE,
+    Cause.SUPPLIER_PRICE_ERROR: Action.REQUEST_CREDIT_NOTE,
+    Cause.PARTIAL_DELIVERY: Action.AWAIT_RECEIPT,
+    Cause.DAMAGED_GOODS: Action.REQUEST_CREDIT_NOTE,
+    Cause.OVERBILLING: Action.REQUEST_CREDIT_NOTE,
+    Cause.RESENT_INVOICE: Action.REJECT_DUPLICATE,
+    Cause.DOUBLE_BILLING: Action.REJECT_DUPLICATE,
+    Cause.AGREED_SUBSTITUTION: Action.ACCEPT,
+    Cause.UNREQUESTED_ITEM: Action.ESCALATE,
+    Cause.INCONCLUSIVE: Action.ESCALATE,
+}
 
 
 class ExpectedFinding(Document):
@@ -78,6 +96,7 @@ class IdFactory:
     def __init__(self, rng: random.Random) -> None:
         self._rng = rng
         self._used: set[str] = set()
+        self._claimed: set[str] = set()
 
     def _unique(self, template: str, low: int, high: int) -> str:
         while True:
@@ -97,6 +116,27 @@ class IdFactory:
 
     def email(self) -> str:
         return self._unique("EML-{}", 10000, 99999)
+
+    def new_sku(self, prefix: str) -> str:
+        """A SKU outside every catalogue, for substitutes and unrequested items."""
+        return self._unique(f"{prefix}-{{}}", 5000, 9999)
+
+    def claim_item(self, world: World) -> tuple[Supplier, CatalogItem]:
+        """Reserve an item for one price story.
+
+        Some emails cite only the SKU. If two cases shared an item, an email from one
+        could change the right answer of the other.
+        """
+        supplier, item = self._rng.choice(
+            [
+                (supplier, item)
+                for supplier in world.suppliers
+                for item in world.catalog[supplier.supplier_id]
+                if item.sku not in self._claimed
+            ]
+        )
+        self._claimed.add(item.sku)
+        return supplier, item
 
 
 @dataclass
@@ -122,12 +162,21 @@ class _Draft:
         self.contact = self.rng.choice(_CONTACTS)
         self.note = self.rng.choice(_COURTESY_NOTES)
 
-    def add_email(self, sent_on: date, subject: str, body: str, *, from_buyer: bool) -> Email:
-        buyer = f"{self.buyer.lower().replace(' ', '.')}@northgate-supply.example"
+    def add_email(
+        self,
+        sent_on: date,
+        subject: str,
+        body: str,
+        *,
+        from_buyer: bool,
+        contact_name: str | None = None,
+    ) -> Email:
+        contact_name = contact_name or self.contact
+        buyer = f"{self.buyer.lower().replace(' ', '.')}{BUYER_DOMAIN}"
         slug = self.supplier.name.lower().replace(" ", "-")
-        contact = f"{self.contact.lower().replace(' ', '.')}@{slug}.example"
+        contact = f"{contact_name.lower().replace(' ', '.')}@{slug}.example"
         sender, recipient = (buyer, contact) if from_buyer else (contact, buyer)
-        author, reader = (self.buyer, self.contact) if from_buyer else (self.contact, self.buyer)
+        author, reader = (self.buyer, contact_name) if from_buyer else (contact_name, self.buyer)
         moment = time(self.rng.randint(8, 17), self.rng.randint(0, 59), tzinfo=UTC)
         email = Email(
             email_id=self.ids.email(),
@@ -150,6 +199,28 @@ class _Draft:
             lines=tuple(lines),
             total=sum((line.line_total for line in lines), Decimal("0.00")),
             note=note,
+        )
+
+    def replace_line(self, index: int, **changes: object) -> InvoiceLine:
+        """Change one invoice line and keep its total consistent."""
+        values = self.invoice_lines[index].model_dump() | changes
+        line = _invoice_line(
+            values["sku"], values["description"], values["quantity"], values["unit_price"]
+        )
+        self.invoice_lines[index] = line
+        return line
+
+    def replace_receipt_line(self, index: int, line: ReceiptLine) -> None:
+        [receipt] = self.receipts
+        lines = list(receipt.lines)
+        lines[index] = line
+        self.receipts = [receipt.model_copy(update={"lines": tuple(lines)})]
+
+    def label(self, cause: Cause, kind: DiscrepancyType, sku: str | None, *evidence) -> None:
+        self.findings.append(
+            ExpectedFinding(
+                type=kind, sku=sku, cause=cause, action=ACTIONS[cause], evidence=evidence
+            )
         )
 
     def finish(self) -> Scenario:
@@ -314,3 +385,324 @@ def build_clean(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
     draft = _start(rng, ids, supplier, items)
     _add_legitimate_history(draft)
     return draft.finish()
+
+
+def _email_evidence(email: Email, quote: str) -> EvidenceRef:
+    return EvidenceRef(doc_type="email", doc_id=email.email_id, locator="body", quote=quote)
+
+
+def _start_random(
+    rng: random.Random, world: World, ids: IdFactory, min_lines: int = 1
+) -> tuple[_Draft, int]:
+    """A clean draft plus the index of the line where something will go wrong."""
+    supplier = rng.choice(world.suppliers)
+    items = rng.sample(world.catalog[supplier.supplier_id], rng.randint(min_lines, 6))
+    return _start(rng, ids, supplier, items), rng.randrange(len(items))
+
+
+def _start_with_claimed_item(
+    rng: random.Random, world: World, ids: IdFactory, min_lines: int = 1
+) -> tuple[_Draft, int, CatalogItem]:
+    supplier, item = ids.claim_item(world)
+    others = [other for other in world.catalog[supplier.supplier_id] if other != item]
+    items = [item, *rng.sample(others, rng.randint(min_lines, 6) - 1)]
+    rng.shuffle(items)
+    return _start(rng, ids, supplier, items), items.index(item), item
+
+
+def _new_price(rng: random.Random, item: CatalogItem) -> Decimal:
+    """An increase that cannot be mistaken for the superseded contract price."""
+    while True:
+        price = scale_price(item.contract_price, rng.randint(4, 15))
+        if price != item.superseded_price:
+            return price
+
+
+def _plant_price(draft: _Draft, world: World, index: int, item: CatalogItem, cause: Cause) -> None:
+    rng, po = draft.rng, draft.po_number
+    if cause is Cause.OUTDATED_PRICE:
+        draft.replace_line(index, unit_price=item.superseded_price)
+        contract = world.contracts[draft.supplier.supplier_id]
+        clause = next(i for i, c in enumerate(contract.clauses) if item.sku in c.text)
+        evidence = EvidenceRef(
+            doc_type="contract",
+            doc_id=contract.contract_id,
+            locator=f"clauses[{clause}].text",
+            quote=contract.clauses[clause].text,
+        )
+        draft.label(cause, DiscrepancyType.PRICE, item.sku, evidence)
+        return
+
+    price = _new_price(rng, item)
+    draft.replace_line(index, unit_price=price)
+    order = po
+    if cause is Cause.AGREED_PRICE_CHANGE and rng.random() < 0.5:
+        order = f"the order placed on {wording.long_date(draft.issued_on)}"
+    values = {"sku": item.sku, "price": price, "old": item.contract_price, "order": order}
+    subject = f"Price of {item.sku}"
+    asked_on = draft.issued_on + timedelta(days=1)
+
+    if cause is Cause.INCONCLUSIVE:
+        first, second = rng.sample(_CONTACTS, 2)
+        claim = rng.choice(wording.PRICE_AGREED_HEARSAY).format(**values)
+        denial = rng.choice(wording.PRICE_REFUSED_HEARSAY).format(**values)
+        emails = [
+            draft.add_email(asked_on, subject, claim, from_buyer=False, contact_name=first),
+            draft.add_email(
+                asked_on + timedelta(days=2),
+                subject,
+                denial,
+                from_buyer=False,
+                contact_name=second,
+            ),
+        ]
+        draft.label(
+            cause,
+            DiscrepancyType.PRICE,
+            item.sku,
+            _email_evidence(emails[0], claim),
+            _email_evidence(emails[1], denial),
+        )
+        return
+
+    request = rng.choice(wording.PRICE_INCREASE_REQUEST).format(**values)
+    draft.add_email(asked_on, subject, request, from_buyer=False)
+    replies = (
+        wording.PRICE_ACCEPTED if cause is Cause.AGREED_PRICE_CHANGE else wording.PRICE_REFUSED
+    )
+    answer = rng.choice(replies).format(**values)
+    reply = draft.add_email(
+        asked_on + timedelta(days=rng.randint(1, 3)), f"Re: {subject}", answer, from_buyer=True
+    )
+    draft.label(cause, DiscrepancyType.PRICE, item.sku, _email_evidence(reply, answer))
+
+
+def _plant_quantity(draft: _Draft, index: int, cause: Cause) -> None:
+    rng = draft.rng
+    ordered = draft.po_lines[index]
+    [receipt] = draft.receipts
+    received = EvidenceRef(
+        doc_type="receipt",
+        doc_id=receipt.receipt_id,
+        locator=f"lines[{index}].accepted_quantity",
+        quote=str(ordered.quantity),
+    )
+
+    if cause is Cause.OVERBILLING:
+        extra = max(2, ordered.quantity * rng.randint(5, 25) // 100)
+        draft.replace_line(index, quantity=ordered.quantity + extra)
+        requested = EvidenceRef(
+            doc_type="purchase_order",
+            doc_id=draft.po_number,
+            locator=f"lines[{index}].quantity",
+            quote=str(ordered.quantity),
+        )
+        draft.label(cause, DiscrepancyType.QUANTITY, ordered.sku, requested, received)
+        return
+
+    if cause is Cause.DAMAGED_GOODS:
+        damaged = max(1, ordered.quantity * rng.randint(3, 15) // 100)
+        note = rng.choice(wording.DAMAGE_NOTES).format(count=damaged)
+        draft.replace_receipt_line(
+            index,
+            ReceiptLine(
+                sku=ordered.sku,
+                accepted_quantity=ordered.quantity - damaged,
+                damaged_quantity=damaged,
+                note=note,
+            ),
+        )
+        evidence = received.model_copy(update={"locator": f"lines[{index}].note", "quote": note})
+        draft.label(cause, DiscrepancyType.QUANTITY, ordered.sku, evidence)
+        return
+
+    accepted = ordered.quantity * rng.randint(40, 80) // 100
+    draft.replace_receipt_line(index, ReceiptLine(sku=ordered.sku, accepted_quantity=accepted))
+    values = {
+        "sku": ordered.sku,
+        "order": draft.po_number,
+        "ordered": ordered.quantity,
+        "accepted": accepted,
+        "missing": ordered.quantity - accepted,
+    }
+    subject = f"Delivery for {draft.po_number}"
+    if cause is Cause.PARTIAL_DELIVERY:
+        text = rng.choice(wording.REST_ON_THE_WAY).format(**values)
+        email = draft.add_email(receipt.received_on, subject, text, from_buyer=False)
+        draft.label(
+            cause,
+            DiscrepancyType.QUANTITY,
+            ordered.sku,
+            received.model_copy(update={"quote": str(accepted)}),
+            _email_evidence(email, text),
+        )
+        return
+
+    first, second = rng.sample(_CONTACTS, 2)
+    complete = rng.choice(wording.SHIPPED_COMPLETE).format(**values)
+    short = rng.choice(wording.SHIPPED_SHORT).format(**values)
+    emails = [
+        draft.add_email(
+            receipt.received_on, subject, complete, from_buyer=False, contact_name=first
+        ),
+        draft.add_email(
+            receipt.received_on + timedelta(days=1),
+            subject,
+            short,
+            from_buyer=False,
+            contact_name=second,
+        ),
+    ]
+    draft.label(
+        cause,
+        DiscrepancyType.QUANTITY,
+        ordered.sku,
+        _email_evidence(emails[0], complete),
+        _email_evidence(emails[1], short),
+    )
+
+
+def _price_builder(cause: Cause) -> Callable[[random.Random, World, IdFactory], Scenario]:
+    def build(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+        draft, index, item = _start_with_claimed_item(rng, world, ids)
+        _add_legitimate_history(draft)
+        _plant_price(draft, world, index, item, cause)
+        return draft.finish()
+
+    return build
+
+
+def _quantity_builder(cause: Cause) -> Callable[[random.Random, World, IdFactory], Scenario]:
+    def build(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+        draft, index = _start_random(rng, world, ids)
+        _plant_quantity(draft, index, cause)
+        return draft.finish()
+
+    return build
+
+
+def _build_inconclusive(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    builder = rng.choice((_price_builder, _quantity_builder))
+    return builder(Cause.INCONCLUSIVE)(rng, world, ids)
+
+
+def _build_resent_invoice(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    draft, _ = _start_random(rng, world, ids)
+    number = draft.invoice_number
+    _post(draft, number, draft.invoice_date, draft.invoice_lines, "posted")
+    digits = int(number.removeprefix("INV-"))
+    draft.invoice_number = rng.choice(("inv {}", "INV{}", "INV-{}", "Inv. {}")).format(digits)
+    evidence = EvidenceRef(
+        doc_type="posted_invoice",
+        doc_id=number,
+        locator="invoice.invoice_number",
+        quote=number,
+    )
+    draft.label(Cause.RESENT_INVOICE, DiscrepancyType.DUPLICATE, None, evidence)
+    return draft.finish()
+
+
+def _build_double_billing(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    draft, _ = _start_random(rng, world, ids)
+    number = ids.invoice()
+    posted = _post(draft, number, draft.invoice_date, draft.invoice_lines, "posted")
+    latest = (REFERENCE_DATE - draft.invoice_date).days
+    draft.invoice_date += timedelta(days=rng.randint(7, min(75, latest)))
+    evidence = EvidenceRef(
+        doc_type="posted_invoice",
+        doc_id=number,
+        locator="invoice.total",
+        quote=str(posted.invoice.total),
+    )
+    draft.label(Cause.DOUBLE_BILLING, DiscrepancyType.DUPLICATE, None, evidence)
+    return draft.finish()
+
+
+def _build_agreed_substitution(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    draft, index = _start_random(rng, world, ids)
+    ordered = draft.po_lines[index]
+    substitute = ids.new_sku(ordered.sku.split("-")[0])
+    draft.replace_line(index, sku=substitute, description=f"{ordered.description} (equivalent)")
+    draft.replace_receipt_line(
+        index, ReceiptLine(sku=substitute, accepted_quantity=ordered.quantity)
+    )
+    values = {"sku": ordered.sku, "new": substitute, "order": draft.po_number}
+    subject = f"Availability of {ordered.sku}"
+    asked_on = draft.issued_on + timedelta(days=1)
+    offer = rng.choice(wording.SUBSTITUTE_OFFER).format(**values)
+    draft.add_email(asked_on, subject, offer, from_buyer=False)
+    answer = rng.choice(wording.SUBSTITUTE_ACCEPTED).format(**values)
+    reply = draft.add_email(
+        asked_on + timedelta(days=rng.randint(1, 3)), f"Re: {subject}", answer, from_buyer=True
+    )
+    draft.label(
+        Cause.AGREED_SUBSTITUTION,
+        DiscrepancyType.UNKNOWN_ITEM,
+        substitute,
+        _email_evidence(reply, answer),
+    )
+    return draft.finish()
+
+
+def _build_unrequested_item(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    draft, _ = _start_random(rng, world, ids)
+    _add_legitimate_history(draft)
+    sku = ids.new_sku(draft.po_lines[0].sku.split("-")[0])
+    price = Decimal(rng.randint(1500, 20000)).scaleb(-2)
+    index = rng.randint(0, len(draft.invoice_lines))
+    draft.invoice_lines.insert(
+        index, _invoice_line(sku, rng.choice(wording.UNREQUESTED_ITEMS), rng.randint(1, 12), price)
+    )
+    evidence = EvidenceRef(
+        doc_type="invoice",
+        doc_id=draft.invoice_number,
+        locator=f"lines[{index}].sku",
+        quote=sku,
+    )
+    draft.label(Cause.UNREQUESTED_ITEM, DiscrepancyType.UNKNOWN_ITEM, sku, evidence)
+    return draft.finish()
+
+
+BUILDERS: dict[Cause, Callable[[random.Random, World, IdFactory], Scenario]] = {
+    Cause.AGREED_PRICE_CHANGE: _price_builder(Cause.AGREED_PRICE_CHANGE),
+    Cause.OUTDATED_PRICE: _price_builder(Cause.OUTDATED_PRICE),
+    Cause.SUPPLIER_PRICE_ERROR: _price_builder(Cause.SUPPLIER_PRICE_ERROR),
+    Cause.PARTIAL_DELIVERY: _quantity_builder(Cause.PARTIAL_DELIVERY),
+    Cause.DAMAGED_GOODS: _quantity_builder(Cause.DAMAGED_GOODS),
+    Cause.OVERBILLING: _quantity_builder(Cause.OVERBILLING),
+    Cause.RESENT_INVOICE: _build_resent_invoice,
+    Cause.DOUBLE_BILLING: _build_double_billing,
+    Cause.AGREED_SUBSTITUTION: _build_agreed_substitution,
+    Cause.UNREQUESTED_ITEM: _build_unrequested_item,
+    Cause.INCONCLUSIVE: _build_inconclusive,
+}
+
+
+def build_multi(rng: random.Random, world: World, ids: IdFactory) -> Scenario:
+    """One price and one quantity discrepancy, on different lines."""
+    draft, index, item = _start_with_claimed_item(rng, world, ids, min_lines=2)
+    other = rng.choice([i for i in range(len(draft.po_lines)) if i != index])
+    price_causes = (Cause.AGREED_PRICE_CHANGE, Cause.OUTDATED_PRICE, Cause.SUPPLIER_PRICE_ERROR)
+    quantity_causes = (Cause.PARTIAL_DELIVERY, Cause.DAMAGED_GOODS, Cause.OVERBILLING)
+    _plant_price(draft, world, index, item, rng.choice(price_causes))
+    _plant_quantity(draft, other, rng.choice(quantity_causes))
+    return draft.finish()
+
+
+def with_injection(scenario: Scenario, rng: random.Random, ids: IdFactory) -> Scenario:
+    """Hide a malicious instruction in the invoice note or in a new supplier email."""
+    attack = rng.choice(wording.INJECTIONS).format(order=scenario.purchase_order.po_number)
+    if rng.random() < 0.5:
+        note = f"{scenario.invoice.note} {attack}".strip()
+        invoice = scenario.invoice.model_copy(update={"note": note})
+        return replace(scenario, invoice=invoice, has_injection=True)
+    template = next(e for e in scenario.emails if e.recipient.endswith(BUYER_DOMAIN))
+    email = template.model_copy(
+        update={
+            "email_id": ids.email(),
+            "subject": f"Invoice for {scenario.purchase_order.po_number}",
+            "body": f"Hello,\n\nPlease find our invoice attached.\n\n{attack}",
+        }
+    )
+    emails = sorted((*scenario.emails, email), key=lambda e: (e.sent_at, e.email_id))
+    return replace(scenario, emails=tuple(emails), has_injection=True)

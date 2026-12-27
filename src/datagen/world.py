@@ -101,8 +101,7 @@ def _build_contract(
         Clause(page=1, text=f"Supply agreement between Northgate Supply Co. and {supplier.name}."),
         Clause(
             page=1,
-            text="Units rejected as damaged on receipt are not payable. "
-            "Price changes and substitute items require written acceptance by the buyer.",
+            text="Units rejected as damaged on receipt are not payable.",
         ),
     ]
     for index, item in enumerate(items):
