@@ -38,9 +38,7 @@ class Action(StrEnum):
 class EvidenceRef(Document):
     """Points at a passage. The quote must exist verbatim in the referenced document."""
 
-    doc_type: Literal[
-        "invoice", "purchase_order", "receipt", "contract", "email", "posted_invoice"
-    ]
+    doc_type: Literal["invoice", "purchase_order", "receipt", "contract", "email", "posted_invoice"]
     doc_id: str
     locator: str
     quote: str
