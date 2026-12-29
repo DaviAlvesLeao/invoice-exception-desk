@@ -39,7 +39,8 @@ def connect(database):
     opened = []
 
     def open_connection():
-        opened.append(psycopg.connect(database))
+        # A test that would wait forever for a lock fails after three seconds instead.
+        opened.append(psycopg.connect(database, options="-c lock_timeout=3s"))
         return opened[-1]
 
     yield open_connection
