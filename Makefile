@@ -1,7 +1,7 @@
 PYTHON ?= python3.12
 BIN := .venv/bin
 
-.PHONY: install data up down test lint
+.PHONY: install data db up down test lint
 
 install: .venv/installed
 
@@ -12,6 +12,9 @@ install: .venv/installed
 
 data: install
 	$(BIN)/datagen --out data
+
+db:
+	docker compose up --detach --wait db
 
 up:
 	@test -f data/generated/erp.json || { echo "No data yet. Run 'make data' first."; exit 1; }

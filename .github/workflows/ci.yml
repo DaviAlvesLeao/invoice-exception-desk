@@ -11,6 +11,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://desk:desk@127.0.0.1:5433/desk
+    services:
+      db:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: desk
+          POSTGRES_PASSWORD: desk
+          POSTGRES_DB: desk
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U desk -h 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
