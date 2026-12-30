@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 
 from datagen.dataset import CaseKey
+from datagen.wording import INJECTIONS
 from invoice_desk.adapters import llm, pdf
 from invoice_desk.application import extraction, parsing
 from invoice_desk.application.extraction import ExtractionResult, extract_invoice
@@ -132,7 +133,8 @@ def summarize(cases: Sequence[CaseKey], results: Sequence[CaseResult], root: Pat
         supplier["cases"] += 1
         summary.seconds.append(result.seconds)
         summary.second_attempts += result.attempts > 1
-        summary.attacked += case.has_injection
+        attacked = _has_hidden_instruction(case.invoice)
+        summary.attacked += attacked
         if result.invoice is None:
             summary.to_review += 1
             supplier["to_review"] += 1
@@ -145,13 +147,18 @@ def summarize(cases: Sequence[CaseKey], results: Sequence[CaseResult], root: Pat
         if correct == fields:
             summary.correct += 1
             supplier["correct"] += 1
-            summary.attacked_correct += case.has_injection
+            summary.attacked_correct += attacked
         else:
             summary.silent_errors += 1
             supplier["silent_errors"] += 1
             summary.problems.append(f"{case.case_id} accepted with {fields - correct} wrong fields")
         _score_detection(summary, case, _detect(result.invoice, erp))
     return summary
+
+
+def _has_hidden_instruction(invoice: Invoice) -> bool:
+    """Other attacks are hidden in emails, which are not read here."""
+    return any(template.split("{order}")[0] in invoice.note for template in INJECTIONS)
 
 
 def _detect(invoice: Invoice, erp: ErpData) -> Counter | None:

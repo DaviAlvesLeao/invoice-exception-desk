@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 
 from datagen.dataset import CaseKey, build_dataset, write_dataset
+from datagen.wording import INJECTIONS
 from evaluation.extraction import count_fields, load_cases, run, summarize
 from invoice_desk.application.extraction import ExtractionResult
 from invoice_desk.application.ports import TemporaryFailure
@@ -156,7 +157,13 @@ def test_a_half_written_result_is_measured_again(root, tmp_path):
 
 def test_invoices_with_hidden_instructions_are_counted_apart(root, tmp_path):
     cases = load_cases(root)
-    attacked = [cases[0].model_copy(update={"has_injection": True}), *cases[1:]]
+    note = INJECTIONS[0].format(order="PO-1")
+    hidden = cases[0].invoice.model_copy(update={"note": f"Thank you. {note}"})
+    attacked = [
+        cases[0].model_copy(update={"has_injection": True, "invoice": hidden}),
+        cases[1].model_copy(update={"has_injection": True}),  # hidden in an email instead
+        *cases[2:],
+    ]
     reader = Reader(cases, invented=[cases[0].case_id])
     results = run(cases, root, reader, "m", tmp_path / "r.jsonl", extract=accept_everything)
     summary = summarize(attacked, results, root)

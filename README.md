@@ -20,31 +20,68 @@ looks for the reason, and a person decides.
 | Stage | Result | |
 |---|---|---|
 | 1 | Synthetic dataset with a planted answer key, and a mock ERP | Built |
-| 2 | Invoice extraction, matching rules and job queue | Next |
-| 3 | Fixed-flow baseline and first evaluation | |
+| 2 | Invoice extraction, matching rules and job queue | Built |
+| 3 | Fixed-flow baseline and first evaluation | Next |
 | 4 | Investigator agent, compared with the baseline | |
 | 5 | Review screens, public demo and case study | |
 
-There are no accuracy results yet. They arrive with stage 3.
+The investigation, which is the AI agent itself, does not exist yet. What works today is everything
+before it: reading an invoice and finding what does not match.
+
+## Results so far
+
+A small local model (`qwen2.5:7b`) read the 100 development invoices:
+
+- **78** were accepted, with every field correct.
+- **22** were refused by the checks and sent to a person.
+- **0** were accepted with a wrong field.
+
+The model only copies text. Code converts it, checks the arithmetic and confirms that every value is
+printed on the page. The [full results](docs/results/stage-2-extraction.md) include the failures and
+the limits of these numbers.
+
+## How it works
+
+```
+PDF -> read (model) -> check (code) -> compare with the ERP (code) -> investigate (stages 3 and 4)
+            \_____________\________________\-> a person, with the reason
+```
+
+Each step is a job in a PostgreSQL queue. A worker can be killed in the middle of a job: the job is
+taken over later, and its result is saved once.
 
 ## Try it
 
 You need Python 3.12, Docker with Compose, and Make.
 
 ```bash
-make data   # 180 invoice PDFs, the ERP export and the answer key
-make up     # mock ERP on http://127.0.0.1:8100/docs
-make down
+make data     # 180 invoice PDFs, the ERP export and the answer key
+make up       # PostgreSQL, and the mock ERP on http://127.0.0.1:8100/docs
+make worker   # processes the queue until you press Ctrl+C
 ```
 
-The mock ERP answers in 100 to 800 ms and fails about 5% of requests with a `503`, on purpose.
-Its clients will have to cope with that.
+In another terminal:
 
-`make test` and `make lint` run the checks.
+```bash
+.venv/bin/desk submit data/generated/invoices/case-014.pdf
+.venv/bin/desk show        # lists the invoices; add an ID to see its discrepancies
+```
+
+Reading needs a language model. The default is [Ollama](https://ollama.com) on your machine, after
+`ollama pull qwen2.5:7b`. Any API that follows the OpenAI chat format works: see
+[.env.example](.env.example). `make down` stops the services.
+
+The mock ERP answers in 100 to 800 ms and fails about 5% of requests with a `503`, on purpose.
+The desk has to cope with that.
+
+`make test` and `make lint` run the checks, which need no language model.
 
 ## Documentation
 
 - [Data card](docs/data-card.md): what the dataset contains, how it is labelled, and its limits
 - [ADR 1](docs/adr/0001-deterministic-core-with-investigator-agent.md): deterministic core with an investigator agent
 - [ADR 2](docs/adr/0002-synthetic-data-with-planted-errors.md): synthetic data with planted errors
+- [ADR 3](docs/adr/0003-postgresql-job-queue.md): job queue in PostgreSQL
+- [ADR 4](docs/adr/0004-model-copies-code-calculates.md): the model copies, the code calculates
+- [Stage 2 results](docs/results/stage-2-extraction.md): how well invoices are read
 - [Design](docs/design.md) (in Portuguese)
