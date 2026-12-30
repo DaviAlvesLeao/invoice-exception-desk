@@ -101,5 +101,5 @@ def _show(conn: psycopg.Connection, invoice_id: UUID | None) -> None:
     for error in stored.errors:
         print("problem:", error)
     for item in stored.discrepancies:
-        subject = f"duplicate of {item.duplicate_of}" if item.duplicate_of else item.sku
+        subject = f"of {item.duplicate_of}" if item.duplicate_of else item.sku
         print(f"discrepancy: {item.type} {subject}, USD {item.amount_at_risk} at risk")
