@@ -5,4 +5,5 @@ __pycache__/
 .ruff_cache/
 .env
 data/generated/
+data/results/
 data/answer_keys/generated.jsonl

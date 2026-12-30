@@ -1,7 +1,7 @@
 PYTHON ?= python3.12
 BIN := .venv/bin
 
-.PHONY: install data db up worker down test lint
+.PHONY: install data db up worker down test lint eval-extraction
 
 install: .venv/installed
 
@@ -34,3 +34,7 @@ test: install
 lint: install
 	$(BIN)/ruff check .
 	$(BIN)/ruff format --check .
+
+# Takes about half an hour with the default local model. It can be stopped and continued.
+eval-extraction: install
+	set -a; [ ! -f .env ] || . ./.env; exec $(BIN)/python -m evaluation.extraction
