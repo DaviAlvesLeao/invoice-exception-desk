@@ -141,3 +141,31 @@ def _one(conn: Connection, query: str, invoice_id: UUID) -> tuple:
     if row is None:
         raise LookupError(f"there is no invoice {invoice_id}")
     return row
+
+
+def list_invoices(conn: Connection, limit: int = 50) -> list[tuple[UUID, str, str | None]]:
+    """ID, state and review reason of the newest invoices."""
+    return conn.execute(
+        "SELECT id, state, review_reason FROM invoices ORDER BY created_at DESC, id LIMIT %s",
+        [limit],
+    ).fetchall()
+
+
+def fail_abandoned_invoices(conn: Connection) -> None:
+    """Mark invoices whose last job died, so that they do not look busy forever."""
+    rows = conn.execute(
+        """
+        SELECT id FROM invoices
+        WHERE state IN ('extracting', 'matching', 'investigating')
+          AND EXISTS (
+            SELECT FROM jobs WHERE invoice_id = invoices.id AND status = 'dead'
+          )
+          AND NOT EXISTS (
+            SELECT FROM jobs
+            WHERE invoice_id = invoices.id AND status IN ('pending', 'running')
+          )
+        FOR UPDATE SKIP LOCKED
+        """
+    ).fetchall()
+    for (invoice_id,) in rows:
+        change_state(conn, invoice_id, InvoiceState.FAILED)

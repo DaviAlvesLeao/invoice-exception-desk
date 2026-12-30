@@ -1,7 +1,7 @@
 PYTHON ?= python3.12
 BIN := .venv/bin
 
-.PHONY: install data db up down test lint
+.PHONY: install data db up worker down test lint
 
 install: .venv/installed
 
@@ -19,6 +19,11 @@ db:
 up:
 	@test -f data/generated/erp.json || { echo "No data yet. Run 'make data' first."; exit 1; }
 	docker compose up --build --detach --wait
+
+# Settings may come from .env; see .env.example.
+worker: install
+	$(BIN)/desk migrate
+	set -a; [ ! -f .env ] || . ./.env; exec $(BIN)/desk worker
 
 down:
 	docker compose down

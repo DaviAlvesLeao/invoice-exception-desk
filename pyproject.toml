@@ -22,6 +22,7 @@ dev = [
 
 [project.scripts]
 datagen = "datagen.cli:main"
+desk = "invoice_desk.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
