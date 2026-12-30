@@ -7,13 +7,13 @@ saves the result, the new state, the next job and the event together, or none of
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
-from psycopg import Connection
+from psycopg import Connection, OperationalError
 
 from invoice_desk.adapters.pdf import UnreadablePdf, read_text
 from invoice_desk.adapters.postgres.invoices import (
@@ -27,7 +27,15 @@ from invoice_desk.adapters.postgres.invoices import (
     replace_discrepancies,
     save_extraction,
 )
-from invoice_desk.adapters.postgres.queue import Job, claim, complete, enqueue, fail, retry_delay
+from invoice_desk.adapters.postgres.queue import (
+    Job,
+    claim,
+    complete,
+    enqueue,
+    fail,
+    holds,
+    retry_delay,
+)
 from invoice_desk.application.extraction import extract_invoice
 from invoice_desk.application.ports import ErpGateway, StructuredModel, TemporaryFailure
 from invoice_desk.application.processing import ErpFacts, NeedsPerson, gather_facts
@@ -38,6 +46,7 @@ from invoice_desk.domain.states import InvoiceState, ReviewReason
 # Longer than the slowest job: two model calls of two minutes each.
 LEASE = timedelta(minutes=5)
 IDLE_SECONDS = 1.0
+RECONNECT_SECONDS = 5.0
 log = logging.getLogger("invoice_desk.worker")
 
 
@@ -133,6 +142,19 @@ def submit(conn: Connection, pdf: bytes) -> tuple[UUID, bool]:
     return invoice_id, created
 
 
+def retry(conn: Connection, invoice_id: UUID) -> bool:
+    """Give a failed invoice a new round. Does not commit. Return False if it is not needed."""
+    stored = get_invoice(conn, invoice_id)
+    if stored.state is not InvoiceState.FAILED:
+        return False
+    # What was already read is kept, so only the comparison has to be repeated.
+    kind = "match" if stored.invoice else "extract"
+    (dead,) = conn.execute(
+        "SELECT count(*) FROM jobs WHERE invoice_id = %s AND status = 'dead'", [invoice_id]
+    ).fetchone()
+    return enqueue(conn, kind, invoice_id, f"{kind}:{invoice_id}:retry-{dead}")
+
+
 def run_once(conn: Connection, steps: Mapping[str, Step], lease: timedelta = LEASE) -> bool:
     """Handle one job. Return False when there is nothing to do now."""
     with conn.transaction():
@@ -144,6 +166,8 @@ def run_once(conn: Connection, steps: Mapping[str, Step], lease: timedelta = LEA
     log.info("job %s: %s invoice %s", job.id, job.kind, job.invoice_id)
     try:
         with conn.transaction():
+            if not holds(conn, job):
+                raise LostLease
             # After a crash the invoice is already in this state.
             if get_invoice(conn, job.invoice_id).state is not step.state:
                 change_state(conn, job.invoice_id, step.state)
@@ -160,21 +184,38 @@ def run_once(conn: Connection, steps: Mapping[str, Step], lease: timedelta = LEA
     return True
 
 
-def run_forever(conn: Connection, steps: Mapping[str, Step], stop: threading.Event) -> None:
-    """Work until asked to stop. The current job is always finished first."""
+def run_forever(
+    connect: Callable[[], Connection],
+    steps: Mapping[str, Step],
+    stop: threading.Event,
+    pause: float | None = None,
+) -> None:
+    """Work until asked to stop, and reconnect when the database goes away.
+
+    The current job is always finished first. `pause` replaces every wait in tests.
+    """
     while not stop.is_set():
-        if not run_once(conn, steps):
-            stop.wait(IDLE_SECONDS)
+        try:
+            with connect() as conn:
+                while not stop.is_set():
+                    if not run_once(conn, steps):
+                        stop.wait(pause or IDLE_SECONDS)
+        except OperationalError as error:
+            # An unfinished job is safe: its lease expires and it is claimed again.
+            log.warning("lost the database (%s), connecting again", type(error).__name__)
+            stop.wait(pause or RECONNECT_SECONDS)
 
 
 def _give_back(conn: Connection, job: Job, error: Exception) -> None:
     problem = f"{type(error).__name__}: {error}"[:500]
-    if isinstance(error, TemporaryFailure):
-        log.warning("job %s: attempt %s failed: %s", job.id, job.attempts, problem)
+    outage = isinstance(error, TemporaryFailure)
+    if outage:
+        log.warning("job %s: will try again: %s", job.id, problem)
     else:
         log.error("job %s: attempt %s hit a bug or bad data: %s", job.id, job.attempts, problem)
+    wait = retry_delay(job.outages + 1 if outage else job.attempts)
     with conn.transaction():
-        fail(conn, job, problem, retry_delay(job.attempts))
+        fail(conn, job, problem, wait, outage)
         fail_abandoned_invoices(conn)
 
 

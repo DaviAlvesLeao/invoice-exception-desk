@@ -1,4 +1,4 @@
-"""Command line of the desk: migrate, submit, worker and show."""
+"""Command line of the desk: migrate, submit, worker, show and retry."""
 
 import argparse
 import logging
@@ -15,7 +15,7 @@ import psycopg
 from invoice_desk.adapters import erp, llm
 from invoice_desk.adapters.postgres.invoices import get_invoice, list_invoices
 from invoice_desk.adapters.postgres.migrate import apply_schema
-from invoice_desk.worker import ExtractStep, MatchStep, run_forever, run_once, submit
+from invoice_desk.worker import ExtractStep, MatchStep, retry, run_forever, run_once, submit
 
 DEFAULT_DATABASE_URL = "postgresql://desk:desk@127.0.0.1:5433/desk"
 DEFAULT_ERP_URL = "http://127.0.0.1:8100"
@@ -31,17 +31,32 @@ def main(argv: Sequence[str] | None = None) -> None:
     worker.add_argument("--drain", action="store_true", help="stop when nothing is ready to run")
     show = commands.add_parser("show", help="list invoices, or show one")
     show.add_argument("invoice_id", nargs="?", type=UUID, metavar="ID")
+    retry_command = commands.add_parser("retry", help="try a failed invoice again")
+    retry_command.add_argument("invoice_id", type=UUID, metavar="ID")
     args = parser.parse_args(argv)
+    address = os.environ.get("DATABASE_URL") or DEFAULT_DATABASE_URL
 
     try:
-        with psycopg.connect(os.environ.get("DATABASE_URL") or DEFAULT_DATABASE_URL) as conn:
+        conn = psycopg.connect(address)
+    except (psycopg.OperationalError, psycopg.ProgrammingError):
+        # The original message may repeat the address, and with it a password.
+        parser.error("cannot use the database; start it with `make db` or check DATABASE_URL")
+    try:
+        with conn:
             if args.command == "migrate":
                 apply_schema(conn)
             elif args.command == "submit":
                 _submit(conn, args.files)
             elif args.command == "worker":
                 conn.commit()
-                _work(conn, args.drain)
+                _work(conn, address, args.drain)
+            elif args.command == "retry":
+                queued = retry(conn, args.invoice_id)
+                print(
+                    "queued again"
+                    if queued
+                    else "nothing to do: this invoice has not failed, or already waits"
+                )
             else:
                 _show(conn, args.invoice_id)
     except (OSError, LookupError) as error:
@@ -49,8 +64,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     except psycopg.errors.UndefinedTable:
         parser.error("the tables do not exist yet; run `desk migrate` first")
     except psycopg.OperationalError:
-        # The original message may repeat the address, and with it a password.
-        parser.error("cannot use the database; start it with `make db` or check DATABASE_URL")
+        parser.error("lost the database connection")
 
 
 def _submit(conn: psycopg.Connection, files: Sequence[Path]) -> None:
@@ -60,7 +74,7 @@ def _submit(conn: psycopg.Connection, files: Sequence[Path]) -> None:
         print("submitted" if created else "already known:", invoice_id)
 
 
-def _work(conn: psycopg.Connection, drain: bool) -> None:
+def _work(conn: psycopg.Connection, address: str, drain: bool) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     stop = threading.Event()
@@ -79,7 +93,7 @@ def _work(conn: psycopg.Connection, drain: bool) -> None:
             while not stop.is_set() and run_once(conn, steps):
                 pass
         else:
-            run_forever(conn, steps, stop)
+            run_forever(lambda: psycopg.connect(address), steps, stop)
 
 
 def _show(conn: psycopg.Connection, invoice_id: UUID | None) -> None:

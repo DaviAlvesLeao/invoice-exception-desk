@@ -71,7 +71,7 @@ As tarefas 2, 3, 4 e 5 não dependem umas das outras.
 
 As duas funções de `matching.py` nascem com `raise NotImplementedError`; a Tarefa 2 as implementa.
 
-**Transições permitidas:** `received→extracting`; `extracting→matching|needs_review|failed`; `matching→investigating|needs_review|failed`; `investigating→needs_review|failed`; `needs_review→reviewed|matching`; `failed→extracting|matching|investigating`. `reviewed` é final.
+**Transições permitidas:** `received→extracting|failed`; `extracting→matching|needs_review|failed`; `matching→investigating|needs_review|failed`; `investigating→needs_review|failed`; `needs_review→reviewed|matching`; `failed→extracting|matching|investigating`. `reviewed` é final.
 
 - [ ] **Step 1: testes que falham:** cada transição permitida funciona; todas as outras combinações levantam `InvalidTransition`; nenhum arquivo de `domain` importa algo fora da biblioteca padrão, `pydantic` e `invoice_desk.domain` (verificado com `ast`).
 - [ ] **Step 2:** `pytest tests/domain -q`. Esperado: falha de importação.
@@ -183,7 +183,8 @@ As duas funções de `matching.py` nascem com `raise NotImplementedError`; a Tar
 - `enqueue(conn, kind: str, invoice_id: UUID, dedupe_key: str) -> bool`; `False` se a chave já existe
 - `claim(conn, kinds: Sequence[str], lease: timedelta) -> Job | None`
 - `complete(conn, job: Job) -> bool`; `False` se a reserva já não é deste worker
-- `fail(conn, job: Job, error: str, retry_in: timedelta) -> bool`; volta para `pending`, ou vira `dead` na última tentativa
+- `fail(conn, job: Job, error: str, retry_in: timedelta) -> bool`; volta para `pending`, ou vira `dead` na última tentativa. Queda de outro sistema não gasta tentativa e tem limite próprio (`outage=True`)
+- `holds(conn, job: Job) -> bool`; confirma que a tarefa ainda é deste worker
 - `retry_delay(attempts: int) -> timedelta`: 2, 4, 8, 16 s, com teto de 5 min
 - `LostLease(Exception)`
 

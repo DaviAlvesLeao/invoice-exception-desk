@@ -6,6 +6,7 @@ from invoice_desk.domain.states import InvalidTransition, InvoiceState, advance
 
 ALLOWED = {
     ("received", "extracting"),
+    ("received", "failed"),
     ("extracting", "matching"),
     ("extracting", "needs_review"),
     ("extracting", "failed"),

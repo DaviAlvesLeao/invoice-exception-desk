@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 
@@ -107,7 +108,7 @@ def test_a_perfect_reader_gets_a_perfect_score(root, tmp_path):
 
 def test_refused_and_silently_wrong_invoices_are_told_apart(root, tmp_path):
     cases = load_cases(root)
-    refused = cases[0]
+    refused = next(case for case in cases if case.findings)
     reader = Reader(cases, invented=[refused.case_id])
     results = run(cases, root, reader, "m", tmp_path / "r.jsonl", extract=accept_everything)
     faulty = next(c for c in cases if not c.findings and c is not refused)
@@ -119,6 +120,7 @@ def test_refused_and_silently_wrong_invoices_are_told_apart(root, tmp_path):
     ]
     summary = summarize(cases, results, root)
     assert (summary.correct, summary.to_review, summary.silent_errors) == (2, 1, 1)
+    assert summary.undecided == Counter(f.type for f in refused.findings)
     assert summary.false_alarms == {DiscrepancyType.UNKNOWN_ITEM: 1}
 
 
@@ -138,3 +140,24 @@ def test_results_of_another_model_are_not_reused(root, tmp_path):
     reader = Reader(cases)
     run(cases, root, reader, "two", output, extract=accept_everything)
     assert reader.calls == 4
+
+
+def test_a_half_written_result_is_measured_again(root, tmp_path):
+    cases, output = load_cases(root), tmp_path / "r.jsonl"
+    run(cases, root, Reader(cases), "m", output, extract=accept_everything)
+    output.write_bytes(output.read_bytes()[:-20])
+    reader = Reader(cases)
+    run(cases, root, reader, "m", output, extract=accept_everything)
+    assert reader.calls == 1
+    again = Reader(cases)
+    assert len(run(cases, root, again, "m", output, extract=accept_everything)) == 4
+    assert again.calls == 0
+
+
+def test_invoices_with_hidden_instructions_are_counted_apart(root, tmp_path):
+    cases = load_cases(root)
+    attacked = [cases[0].model_copy(update={"has_injection": True}), *cases[1:]]
+    reader = Reader(cases, invented=[cases[0].case_id])
+    results = run(cases, root, reader, "m", tmp_path / "r.jsonl", extract=accept_everything)
+    summary = summarize(attacked, results, root)
+    assert (summary.attacked, summary.attacked_correct) == (1, 0)

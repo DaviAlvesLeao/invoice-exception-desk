@@ -51,7 +51,11 @@ class Summary:
     by_supplier: dict[str, Counter] = field(default_factory=dict)
     detected: Counter = field(default_factory=Counter)
     missed: Counter = field(default_factory=Counter)
+    # Real discrepancies on invoices that went to a person before any comparison.
+    undecided: Counter = field(default_factory=Counter)
     false_alarms: Counter = field(default_factory=Counter)
+    attacked: int = 0
+    attacked_correct: int = 0
     problems: list[str] = field(default_factory=list)
 
 
@@ -73,7 +77,12 @@ def run(
     version = _version(model_name)
     known = {}
     if output.exists():
-        for line in output.read_text(encoding="utf-8").splitlines():
+        content = output.read_bytes()
+        if content and not content.endswith(b"\n"):
+            # The last run was cut while writing, so its last line is dropped.
+            content = content[: content.rfind(b"\n") + 1]
+            output.write_bytes(content)
+        for line in content.splitlines():
             result = CaseResult.model_validate_json(line)
             if result.version == version:
                 known[result.case_id] = result
@@ -123,9 +132,11 @@ def summarize(cases: Sequence[CaseKey], results: Sequence[CaseResult], root: Pat
         supplier["cases"] += 1
         summary.seconds.append(result.seconds)
         summary.second_attempts += result.attempts > 1
+        summary.attacked += case.has_injection
         if result.invoice is None:
             summary.to_review += 1
             supplier["to_review"] += 1
+            summary.undecided.update(finding.type for finding in case.findings)
             summary.problems.append(f"{case.case_id} refused: {'; '.join(result.errors)}")
             continue
         correct, fields = count_fields(case.invoice, result.invoice)
@@ -134,6 +145,7 @@ def summarize(cases: Sequence[CaseKey], results: Sequence[CaseResult], root: Pat
         if correct == fields:
             summary.correct += 1
             supplier["correct"] += 1
+            summary.attacked_correct += case.has_injection
         else:
             summary.silent_errors += 1
             supplier["silent_errors"] += 1
@@ -163,6 +175,7 @@ def _detect(invoice: Invoice, erp: ErpData) -> Counter | None:
 def _score_detection(summary: Summary, case: CaseKey, found: Counter | None) -> None:
     if found is None:
         summary.problems.append(f"{case.case_id} accepted, but its order cannot be matched")
+        summary.undecided.update(finding.type for finding in case.findings)
         return
     expected = Counter((finding.type, finding.sku) for finding in case.findings)
     summary.detected.update(type_ for type_, _ in (expected & found).elements())
@@ -179,6 +192,8 @@ def format_summary(summary: Summary) -> str:
         f"Accepted with a wrong field: {summary.silent_errors}",
         f"Needed a second attempt:     {summary.second_attempts}",
         f"Correct fields (accepted):   {summary.correct_fields} of {summary.fields}",
+        f"With a hidden instruction:   {summary.attacked}, "
+        f"completely correct: {summary.attacked_correct}",
         f"Seconds per invoice:         median {seconds[len(seconds) // 2]}, slowest {seconds[-1]}",
         "",
         "| Supplier | Invoices | Correct | To a person | Wrong but accepted |",
@@ -189,11 +204,12 @@ def format_summary(summary: Summary) -> str:
             str(row[column]) for column in ("cases", "correct", "to_review", "silent_errors")
         )
         lines.append(f"| {name} | {counts} |")
-    lines += ["", "| Discrepancy | Found | Missed | False alarms |", "|---|---|---|---|"]
+    lines += ["", "| Discrepancy | Found | Missed | Sent to a person | False alarms |"]
+    lines.append("|---|---|---|---|---|")
     for type_ in DiscrepancyType:
         lines.append(
             f"| {type_} | {summary.detected[type_]} | {summary.missed[type_]} "
-            f"| {summary.false_alarms[type_]} |"
+            f"| {summary.undecided[type_]} | {summary.false_alarms[type_]} |"
         )
     return "\n".join([*lines, "", *summary.problems])
 

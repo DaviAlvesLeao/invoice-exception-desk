@@ -5,7 +5,7 @@ value is really printed on the document.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from pydantic import ValidationError
@@ -15,6 +15,12 @@ from invoice_desk.application.ports import IncompleteAnswer, StructuredModel
 from invoice_desk.domain.models import Document, Invoice, InvoiceLine
 
 MAX_ATTEMPTS = 2
+_FOREIGN = "EUR|GBP|CHF|JPY|CNY|INR|BRL|CAD|AUD|NZD|MXN|SEK|NOK|DKK|PLN|ZAR|HKD|SGD|[€£¥₹]"
+# A sign, a bracket, another currency or a digit group that the copied amount left behind.
+_LEFT_BEHIND_BEFORE = re.compile(
+    rf"(?:[-\u2212\u2013(]|{_FOREIGN}|\b(?!US\$)[A-Z]{{1,3}}\$|[0-9]['\u2019])\s?(?:US\$|USD|\$)?\s?$"
+)
+_LEFT_BEHIND_AFTER = re.compile(rf"^\s?(?:[-\u2212)]|(?:{_FOREIGN})(?!\w))")
 _SYSTEM = """You copy fields from the text of a supplier invoice into JSON.
 Copy every value exactly as printed, including currency signs, separators and prefixes.
 Never calculate, correct, translate or reformat anything.
@@ -102,6 +108,12 @@ class _Checker:
         value = self.printed(field, value)
         if len(self.errors) > known_errors:
             return None
+        if self._is_part_of_more(value):
+            self.errors.append(
+                f"{field}: {value!r} has a sign, a bracket or another currency next to it, "
+                "so a person must look at it"
+            )
+            return None
         try:
             return parse(value)
         except ValueError as error:
@@ -109,10 +121,21 @@ class _Checker:
             return None
 
     def _is_printed(self, value: str) -> bool:
+        return next(self._places(value), None) is not None
+
+    def _is_part_of_more(self, value: str) -> bool:
+        """Whether no place where the value is printed shows a plain amount in dollars."""
+        return all(
+            _LEFT_BEHIND_BEFORE.search(self._text[: place.start()][-12:])
+            or _LEFT_BEHIND_AFTER.search(self._text[place.end() :][:5])
+            for place in self._places(value)
+        )
+
+    def _places(self, value: str) -> Iterator[re.Match[str]]:
         # Look at the neighbours too, or "PO-1804" would be found inside "PO-18047".
         before = r"(?<!\w)(?<!\w[.,/-])"
         after = r"(?!\w)(?![.,/-]\w)"
-        return re.search(before + re.escape(value) + after, self._text) is not None
+        return re.finditer(before + re.escape(value) + after, self._text)
 
 
 def _squeeze(text: str) -> str:

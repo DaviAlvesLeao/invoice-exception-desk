@@ -19,6 +19,7 @@ class Job:
     invoice_id: UUID
     attempts: int
     max_attempts: int
+    outages: int
     lease_token: UUID
 
 
@@ -71,7 +72,7 @@ def claim(conn: Connection, kinds: Sequence[str], lease: timedelta) -> Job | Non
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, kind, invoice_id, attempts, max_attempts, lease_token
+        RETURNING id, kind, invoice_id, attempts, max_attempts, outages, lease_token
         """,
         {"lease": lease, "kinds": list(kinds)},
     ).fetchone()
@@ -88,20 +89,42 @@ def complete(conn: Connection, job: Job) -> bool:
     return done.rowcount == 1
 
 
-def fail(conn: Connection, job: Job, error: str, retry_in: timedelta) -> bool:
+def holds(conn: Connection, job: Job) -> bool:
+    """Check that the job is still this worker's, and keep it so until the transaction ends."""
+    row = conn.execute(
+        "SELECT FROM jobs WHERE id = %s AND lease_token = %s AND status = 'running' FOR UPDATE",
+        [job.id, job.lease_token],
+    ).fetchone()
+    return row is not None
+
+
+def fail(conn: Connection, job: Job, error: str, retry_in: timedelta, outage: bool = False) -> bool:
     """Schedule another attempt, or give up after the last one.
 
+    An outage of another system gives the attempt back and has its own, higher limit.
     Return False if the lease now belongs to someone else.
     """
     failed = conn.execute(
         """
         UPDATE jobs
-        SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
-            run_at = now() + %s,
-            last_error = %s
-        WHERE id = %s AND lease_token = %s AND status = 'running'
+        SET status = CASE
+                WHEN %(outage)s AND outages + 1 >= max_outages THEN 'dead'
+                WHEN NOT %(outage)s AND attempts >= max_attempts THEN 'dead'
+                ELSE 'pending'
+            END,
+            attempts = attempts - %(outage)s::int,
+            outages = outages + %(outage)s::int,
+            run_at = now() + %(retry_in)s,
+            last_error = %(error)s
+        WHERE id = %(id)s AND lease_token = %(token)s AND status = 'running'
         """,
-        [retry_in, error, job.id, job.lease_token],
+        {
+            "outage": outage,
+            "retry_in": retry_in,
+            "error": error,
+            "id": job.id,
+            "token": job.lease_token,
+        },
     )
     return failed.rowcount == 1
 

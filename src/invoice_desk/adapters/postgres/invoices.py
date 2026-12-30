@@ -156,7 +156,7 @@ def fail_abandoned_invoices(conn: Connection) -> None:
     rows = conn.execute(
         """
         SELECT id FROM invoices
-        WHERE state IN ('extracting', 'matching', 'investigating')
+        WHERE state IN ('received', 'extracting', 'matching', 'investigating')
           AND EXISTS (
             SELECT FROM jobs WHERE invoice_id = invoices.id AND status = 'dead'
           )

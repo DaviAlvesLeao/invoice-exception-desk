@@ -1,12 +1,15 @@
 import json
 import threading
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 
+import psycopg
 import pytest
 from psycopg.pq import TransactionStatus
 
 from datagen.pdf import layout_for, render_invoice
+from invoice_desk import worker
 from invoice_desk.adapters.postgres.invoices import get_invoice
 from invoice_desk.application.ports import TemporaryFailure
 from invoice_desk.domain.findings import DiscrepancyType
@@ -20,7 +23,7 @@ from invoice_desk.domain.models import (
     Supplier,
 )
 from invoice_desk.domain.states import InvoiceState, ReviewReason
-from invoice_desk.worker import ExtractStep, MatchStep, run_once, submit
+from invoice_desk.worker import ExtractStep, MatchStep, retry, run_forever, run_once, submit
 
 LEASE = timedelta(minutes=5)
 
@@ -182,9 +185,9 @@ def test_what_cannot_be_compared_goes_to_a_person(conn, invoice, reason):
 
 @pytest.mark.parametrize("pdf", [b"not a pdf", as_pdf(make_invoice())])
 def test_an_unreadable_invoice_goes_to_a_person(conn, pdf):
-    # The model answers with another invoice, so its fields are not on the document.
+    # The number is part of the supplier's name, but not a number printed on the document.
     desk = Desk(conn, make_invoice())
-    desk.steps["extract"] = ExtractStep(FakeModel(make_invoice(number="")))
+    desk.steps["extract"] = ExtractStep(FakeModel(make_invoice(number="Acme Valve")))
     invoice_id = desk.submit(pdf)
     desk.run_all()
     stored = desk.get(invoice_id)
@@ -216,17 +219,117 @@ def test_an_outage_is_not_a_discrepancy(conn):
     assert desk.get(invoice_id).review_reason is ReviewReason.NO_DISCREPANCIES
 
 
-def test_a_lasting_outage_ends_in_failed(conn):
+def test_a_long_outage_is_waited_out(conn):
     desk = Desk(conn, make_invoice())
     invoice_id = desk.submit(as_pdf(make_invoice()))
     desk.run()
     desk.erp.down = True
+    waits = []
+    for _ in range(20):
+        desk.make_due()
+        desk.run()
+        waits += desk.all("SELECT run_at - now() FROM jobs WHERE kind = 'match'")
+    assert sum((wait for (wait,) in waits), timedelta(0)) > timedelta(minutes=30)
+    desk.erp.down = False
+    desk.make_due()
+    desk.run_all()
+    assert desk.get(invoice_id).review_reason is ReviewReason.NO_DISCREPANCIES
+
+
+def test_a_failed_invoice_can_be_retried_by_a_person(conn):
+    desk = Desk(conn, make_invoice())
+    invoice_id = desk.submit(as_pdf(make_invoice()))
+    desk.run()
+
+    def have_a_bug():
+        raise ValueError("bug")
+
+    desk.erp.before_answer = have_a_bug
     for _ in range(5):
         desk.make_due()
         desk.run()
     assert desk.get(invoice_id).state is InvoiceState.FAILED
     desk.make_due()
     assert desk.run() is False
+    desk.erp.before_answer = lambda: None
+    with conn.transaction():
+        assert retry(conn, invoice_id) is True
+    with conn.transaction():
+        assert retry(conn, invoice_id) is False  # one retry is already waiting
+    desk.run_all()
+    assert desk.get(invoice_id).review_reason is ReviewReason.NO_DISCREPANCIES
+    with conn.transaction():
+        assert retry(conn, invoice_id) is False
+    kinds = desk.all("SELECT kind FROM jobs ORDER BY id")
+    assert kinds == [("extract",), ("match",), ("match",)]  # reading is not repeated
+
+
+def test_an_invoice_that_cannot_even_be_loaded_ends_in_failed(conn):
+    desk = Desk(conn, make_invoice())
+    invoice_id = desk.submit(as_pdf(make_invoice()))
+
+    def refuse(conn, invoice_id):
+        raise MemoryError("too large")
+
+    desk.steps["extract"].load = refuse
+    for _ in range(5):
+        desk.make_due()
+        desk.run()
+    assert desk.get(invoice_id).state is InvoiceState.FAILED
+
+
+def test_a_worker_overtaken_before_it_starts_changes_nothing(conn, connect, monkeypatch):
+    desk = Desk(conn, make_invoice())
+    invoice_id = desk.submit(as_pdf(make_invoice()))
+    desk.run()
+    other = connect()
+    real_holds = worker.holds
+
+    def pause_first(own, job):
+        monkeypatch.setattr(worker, "holds", real_holds)
+        with other.transaction():
+            other.execute("UPDATE jobs SET locked_until = now() - interval '1 second'")
+        assert desk.run(other) is True
+        return real_holds(own, job)
+
+    monkeypatch.setattr(worker, "holds", pause_first)
+    assert desk.run() is True
+    assert desk.get(invoice_id).state is InvoiceState.NEEDS_REVIEW
+    assert len(desk.all("SELECT 1 FROM outbox WHERE event_type = 'invoice.matching'")) == 1
+
+
+def test_the_worker_survives_a_database_restart(conn, connect, database):
+    desk = Desk(conn, make_invoice())
+    invoice_id = desk.submit(as_pdf(make_invoice()))
+    stop = threading.Event()
+    connections = []
+
+    def connect_worker():
+        connections.append(psycopg.connect(database))
+        return connections[-1]
+
+    def cut_the_connection():
+        desk.erp.before_answer = lambda: None
+        with connect().transaction() as transaction:
+            pid = connections[0].info.backend_pid
+            transaction.connection.execute("SELECT pg_terminate_backend(%s)", [pid])
+        desk.make_due()
+
+    desk.erp.before_answer = cut_the_connection
+    thread = threading.Thread(
+        target=run_forever, args=[connect_worker, desk.steps, stop], kwargs={"pause": 0.05}
+    )
+    thread.start()
+    for _ in range(100):
+        if desk.get(invoice_id).state is InvoiceState.NEEDS_REVIEW:
+            break
+        time.sleep(0.05)
+    stop.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert desk.get(invoice_id).state is InvoiceState.NEEDS_REVIEW
+    assert len(connections) == 2
+    assert all(connection.closed for connection in connections)
 
 
 class Killed(BaseException):

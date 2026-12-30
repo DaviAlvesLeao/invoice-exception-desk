@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     run_at timestamptz NOT NULL DEFAULT now(),
     attempts integer NOT NULL DEFAULT 0,
     max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+    -- Failures of outside systems. They do not use up attempts, and 50 last about four hours.
+    outages integer NOT NULL DEFAULT 0,
+    max_outages integer NOT NULL DEFAULT 50 CHECK (max_outages > 0),
     locked_until timestamptz,
     lease_token uuid,
     last_error text

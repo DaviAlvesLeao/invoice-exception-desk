@@ -45,3 +45,22 @@ def test_a_missing_file_stops_the_whole_submission(tmp_path, capsys):
     capsys.readouterr()
     main(["show"])
     assert "no invoices" in capsys.readouterr().out.lower()
+
+
+@pytest.mark.parametrize(
+    "address", ["desk:s3cret@127.0.0.1/desk", "postgresql://desk:s3cret%zz@127.0.0.1/desk"]
+)
+def test_a_wrong_address_never_shows_its_password(address, monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", address)
+    with pytest.raises(SystemExit) as stopped:
+        main(["show"])
+    assert "s3cret" not in capsys.readouterr().err + str(stopped.value)
+
+
+def test_retry_explains_when_there_is_nothing_to_retry(tmp_path, capsys):
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF fake")
+    main(["submit", str(pdf)])
+    invoice_id = capsys.readouterr().out.split()[-1]
+    main(["retry", invoice_id])
+    assert "has not failed" in capsys.readouterr().out

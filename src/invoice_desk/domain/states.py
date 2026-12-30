@@ -29,7 +29,7 @@ class InvalidTransition(ValueError):
 
 
 _NEXT: dict[InvoiceState, frozenset[InvoiceState]] = {
-    InvoiceState.RECEIVED: frozenset({InvoiceState.EXTRACTING}),
+    InvoiceState.RECEIVED: frozenset({InvoiceState.EXTRACTING, InvoiceState.FAILED}),
     InvoiceState.EXTRACTING: frozenset(
         {InvoiceState.MATCHING, InvoiceState.NEEDS_REVIEW, InvoiceState.FAILED}
     ),

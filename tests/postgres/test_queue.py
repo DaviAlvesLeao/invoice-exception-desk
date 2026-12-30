@@ -11,7 +11,14 @@ from datetime import timedelta
 import pytest
 
 from invoice_desk.adapters.postgres.invoices import add_invoice
-from invoice_desk.adapters.postgres.queue import claim, complete, enqueue, fail, retry_delay
+from invoice_desk.adapters.postgres.queue import (
+    claim,
+    complete,
+    enqueue,
+    fail,
+    holds,
+    retry_delay,
+)
 
 LEASE = timedelta(minutes=5)
 KINDS = ["extract"]
@@ -176,6 +183,42 @@ class TestLease:
         assert complete(conn, job) is True
         assert complete(conn, job) is False
         assert fail(conn, job, "late", timedelta(0)) is False
+
+
+class TestOutages:
+    """An outage says nothing about the job, so it must not use up its attempts."""
+
+    def fail_with_outage(self, conn):
+        job = claim(conn, KINDS, LEASE)
+        assert fail(conn, job, "the ERP is down", timedelta(0), outage=True) is True
+        conn.commit()
+        return job
+
+    def test_many_outages_leave_the_attempts_untouched(self, conn, invoice_id):
+        add_jobs(conn, invoice_id, 1)
+        for number in range(10):
+            job = self.fail_with_outage(conn)
+            assert (job.attempts, job.outages) == (1, number)
+        assert row(conn, job.id, "status") == "pending"
+
+    def test_an_endless_outage_ends_the_job(self, conn, invoice_id):
+        add_jobs(conn, invoice_id, 1)
+        conn.execute("UPDATE jobs SET max_outages = 2")
+        self.fail_with_outage(conn)
+        job = self.fail_with_outage(conn)
+        assert row(conn, job.id, "status") == "dead"
+
+
+class TestHolds:
+    def test_only_the_current_worker_holds_the_job(self, conn, invoice_id):
+        add_jobs(conn, invoice_id, 1)
+        first = claim(conn, KINDS, LEASE)
+        assert holds(conn, first) is True
+        expire_lease(conn, first)
+        second = claim(conn, KINDS, LEASE)
+        assert (holds(conn, first), holds(conn, second)) == (False, True)
+        complete(conn, second)
+        assert holds(conn, second) is False
 
 
 class TestRetry:

@@ -105,6 +105,60 @@ def test_a_wrong_answer_gets_one_more_chance_with_its_errors(answer, mentioned):
     assert mentioned in model.prompts[1][1]
 
 
+def one_line_invoice(quantity, price, total):
+    """The document prints the values as given, and the model copies only the plain digits."""
+    text = (
+        "Acme Valves\nInvoice no. INV-1\nDate 2026-03-24\nPO PO-1\n"
+        f"V-20 Valve {quantity} {price} {total}\nTotal due {total}\n"
+    )
+    line = {"sku": "V-20", "description": "Valve", "quantity": "5"}
+    answer = {
+        "supplier_name": "Acme Valves",
+        "invoice_number": "INV-1",
+        "invoice_date": "2026-03-24",
+        "po_number": "PO-1",
+        "lines": [{**line, "unit_price": "10.00", "line_total": "50.00"}],
+        "total": "50.00",
+    }
+    return extract_invoice(text, FakeModel(answer, answer))
+
+
+@pytest.mark.parametrize(
+    ("quantity", "price", "total"),
+    [
+        ("5", "10.00", "50.00"),
+        ("5", "$10.00", "$50.00"),
+        ("5", "USD 10.00", "USD 50.00"),
+        ("5", "US$ 10.00", "US$ 50.00"),
+    ],
+)
+def test_plain_dollar_amounts_are_accepted(quantity, price, total):
+    assert one_line_invoice(quantity, price, total).invoice is not None
+
+
+@pytest.mark.parametrize(
+    ("quantity", "price", "total"),
+    [
+        ("-5", "10.00", "-50.00"),
+        ("5", "10.00", "-$50.00"),
+        ("5", "10.00", "- 50.00"),
+        ("5", "10.00", "\u221250.00"),
+        ("5", "10.00", "50.00-"),
+        ("5", "10.00", "(50.00)"),
+        ("5", "10.00", "(USD 50.00)"),
+        ("5", "\u20ac10.00", "\u20ac50.00"),
+        ("5", "EUR 10.00", "EUR 50.00"),
+        ("5", "10.00 EUR", "50.00 EUR"),
+        ("5", "R$ 10.00", "R$ 50.00"),
+        ("5", "10.00", "1'50.00"),
+    ],
+)
+def test_what_surrounds_an_amount_is_not_lost(quantity, price, total):
+    result = one_line_invoice(quantity, price, total)
+    assert result.invoice is None
+    assert any("total" in error for error in result.errors)
+
+
 def test_two_wrong_answers_are_never_patched_up():
     wrong = changed(po_number="PO-99999")
     result = extract_invoice(TEXT, FakeModel(wrong, wrong))
