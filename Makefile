@@ -22,8 +22,7 @@ up:
 
 # Settings may come from .env; see .env.example.
 worker: install
-	$(BIN)/desk migrate
-	set -a; [ ! -f .env ] || . ./.env; exec $(BIN)/desk worker
+	set -a; [ ! -f .env ] || . ./.env; $(BIN)/desk migrate && exec $(BIN)/desk worker
 
 down:
 	docker compose down
