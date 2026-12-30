@@ -20,8 +20,8 @@ Keep the queue in a table of the same database.
 - Each claim gets a new token. A slow worker that comes back with an old token cannot save.
 - Bugs and crashes use up attempts, with waits of 2, 4, 8 and 16 seconds. After five the job is
   dead and the invoice fails.
-- An outage of the ERP or the model uses up no attempt. Waits grow to five minutes, for about four
-  hours. `desk retry` gives a failed invoice another round.
+- An outage of the ERP or the model uses up no attempt. Waits grow to five minutes, for more than
+  three hours. `desk retry` gives a failed invoice another round.
 - No transaction stays open while the ERP or the model is being called.
 
 ## Consequences
